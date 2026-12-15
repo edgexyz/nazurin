@@ -66,11 +66,10 @@ class Danbooru:
         url = post["file_url"]
         artists = post["tag_string_artist"]
         title, filename = self._get_names(post)
-        imgs = []
-        files = []
+        files: list[File] = []
         destination, filename = self.get_storage_dest(post, filename)
         if is_image(url):
-            imgs.append(
+            files.append(
                 Image(
                     filename,
                     url,
@@ -100,7 +99,7 @@ class Danbooru:
                 "has_children": post["has_children"],
             },
         )
-        return DanbooruIllust(int(post["id"]), imgs, caption, post, files)
+        return DanbooruIllust(int(post["id"]), files, caption, post)
 
     @staticmethod
     def get_storage_dest(post: dict, filename: str) -> tuple[str, str]:

@@ -16,7 +16,7 @@ from pixivpy3 import AppPixivAPI, PixivError
 
 from nazurin.config import NAZURIN_DATA
 from nazurin.database import Database
-from nazurin.models import Caption, File, Illust, Ugoira
+from nazurin.models import Animation, Caption, File, Illust
 from nazurin.utils import Request, logger
 from nazurin.utils.decorators import async_wrap
 from nazurin.utils.exceptions import NazurinError
@@ -119,7 +119,7 @@ class Pixiv:
         imgs = self.get_images(illust)
         return PixivIllust(illust.id, imgs, caption, illust)
 
-    async def view_ugoira(self, illust) -> Ugoira:
+    async def view_ugoira(self, illust) -> PixivIllust:
         """Download ugoira zip file, store animation data and convert ugoira to mp4."""
         metadata = await Pixiv.ugoira_metadata(illust.id)
         frames = metadata.ugoira_metadata
@@ -134,9 +134,14 @@ class Pixiv:
             await gif_zip.download(session)
         async with aiofiles.open(metafile.path, "w") as f:
             await f.write(json.dumps(frames))
-        video = await self.ugoira_to_mp4(gif_zip, frames)
+        video = await self.ugoira_to_mp4(
+            gif_zip,
+            frames,
+            width=illust.width,
+            height=illust.height,
+        )
         caption = self.build_caption(illust)
-        return Ugoira(illust.id, video, caption, illust, files)
+        return PixivIllust(illust.id, [video, *files], caption, illust)
 
     async def bookmark(
         self,
@@ -177,7 +182,14 @@ class Pixiv:
             response = await func(*args)
         return response
 
-    async def ugoira_to_mp4(self, ugoira_zip: File, ugoira_metadata: dict) -> File:
+    async def ugoira_to_mp4(
+        self,
+        ugoira_zip: File,
+        ugoira_metadata: dict,
+        *,
+        width: int = 0,
+        height: int = 0,
+    ) -> Animation:
         @async_wrap
         def extract_zip(ugoira_zip: File, to_path: str):
             with zipfile.ZipFile(ugoira_zip.path, "r") as zip_file:
@@ -221,7 +233,19 @@ class Pixiv:
                 raise NazurinError("Failed to convert ugoira to mp4.") from None
 
         folder = ugoira_zip.name[:-4]
-        output_mp4 = File(folder + ".mp4", None, DESTINATION)
+        duration = (
+            round(sum(frame.delay for frame in ugoira_metadata.frames) / 1000)
+            if ugoira_metadata.frames
+            else 0
+        )
+        output_mp4 = Animation(
+            folder + ".mp4",
+            None,
+            DESTINATION,
+            width=width,
+            height=height,
+            duration=duration,
+        )
         if await output_mp4.exists():
             return output_mp4
 

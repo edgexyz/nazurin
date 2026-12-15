@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
     from aiohttp import ClientResponse
 
-from nazurin.models import Illust, Image
+from nazurin.models import Illust
 from nazurin.utils.decorators import Cache, network_retry
 from nazurin.utils.exceptions import NazurinError
 from nazurin.utils.helpers import fromasctimeformat
@@ -129,40 +129,19 @@ class WebAPI(BaseAPI):
             WebAPI.cookies["auth_token"] = WebAPI.auth_token
 
     async def fetch(self, status_id: int) -> Illust:
-        """Fetch & return tweet images and information."""
+        """Fetch & return tweet media and information."""
 
         if AUTH_TOKEN:
             tweet = await self.tweet_detail(status_id)
         else:
             tweet = await self.tweet_result_by_rest_id(status_id)
 
-        if "extended_entities" not in tweet:
-            raise NazurinError("No photo found.")
-        media = tweet["extended_entities"]["media"]
-        imgs: list[Image] = []
-        for medium in media:
-            if medium["type"] == "photo":
-                index = len(imgs)
-                original_info = medium["original_info"]
-                imgs.append(
-                    BaseAPI.parse_photo(
-                        tweet,
-                        {
-                            "url": medium["media_url_https"],
-                            "width": original_info["width"],
-                            "height": original_info["height"],
-                        },
-                        index,
-                    ),
-                )
-            else:
-                # video or animated_gif
-                variants = medium["video_info"]["variants"]
-                return await self.get_best_video(tweet, variants)
-        if len(imgs) == 0:
-            raise NazurinError("No photo found.")
+        media_items = (tweet.get("extended_entities") or {}).get("media") or []
+        if not media_items:
+            raise NazurinError("No media found.")
+        files = self.parse_media(tweet, media_items)
         caption = self.build_caption(tweet)
-        return Illust(status_id, imgs, caption, tweet)
+        return Illust(int(tweet["id_str"]), files, caption, tweet)
 
     async def tweet_detail(self, tweet_id: str):
         logger.info("Fetching tweet {} from web API /TweetDetail", tweet_id)
@@ -178,8 +157,7 @@ class WebAPI(BaseAPI):
                 ),
             },
         )
-        variables = WebAPI.variables
-        variables.update({"focalTweetId": tweet_id})
+        variables = {**WebAPI.variables, "focalTweetId": tweet_id}
         params = {
             "variables": json.dumps(variables),
             "features": json.dumps(WebAPI.features),
@@ -197,8 +175,7 @@ class WebAPI(BaseAPI):
     async def tweet_result_by_rest_id(self, tweet_id: str):
         logger.info("Fetching tweet {} from web API /TweetResultByRestId", tweet_id)
         api = "https://api.x.com/graphql/zAz9764BcLZOJ0JU2wrd1A/TweetResultByRestId"
-        variables = WebAPI.variables
-        variables.update({"tweetId": tweet_id})
+        variables = {**WebAPI.variables, "tweetId": tweet_id}
         params = {
             "variables": json.dumps(variables),
             "features": json.dumps(WebAPI.features),

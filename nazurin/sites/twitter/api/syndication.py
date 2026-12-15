@@ -1,6 +1,6 @@
 from http import HTTPStatus
 
-from nazurin.models import Illust, Image, Ugoira
+from nazurin.models import Illust, Image
 from nazurin.utils import Request
 from nazurin.utils.decorators import network_retry
 from nazurin.utils.exceptions import NazurinError
@@ -39,13 +39,17 @@ class SyndicationAPI(BaseAPI):
             return tweet
 
     async def fetch(self, status_id: int) -> Illust:
-        """Fetch & return tweet images and information."""
+        """Fetch & return tweet media and information."""
         tweet = await self.get_tweet(status_id)
-        if "video" in tweet:
-            return await self.get_video(tweet)
-        imgs = self.get_images(tweet)
+        media_items = tweet.get("mediaDetails") or []
+        if media_items:
+            files = self.parse_media(tweet, media_items)
+        elif tweet.get("photos"):
+            files = self.get_images(tweet)
+        else:
+            raise NazurinError("No media found.")
         caption = self.build_caption(tweet)
-        return Illust(status_id, imgs, caption, tweet)
+        return Illust(int(tweet["id_str"]), files, caption, tweet)
 
     def get_images(self, tweet) -> list[Image]:
         """Get all images in a tweet."""
@@ -56,7 +60,3 @@ class SyndicationAPI(BaseAPI):
         for index, photo in enumerate(photos):
             imgs.append(BaseAPI.parse_photo(tweet, photo, index))
         return imgs
-
-    async def get_video(self, tweet) -> Ugoira:
-        variants = tweet["mediaDetails"][0]["video_info"]["variants"]
-        return await self.get_best_video(tweet, variants)

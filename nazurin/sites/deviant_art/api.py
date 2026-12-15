@@ -61,7 +61,8 @@ class DeviantArt:
         imgs = self.get_images(deviation)
         caption = self.build_caption(deviation)
         file = await self.get_download(deviation)
-        return Illust(deviation_id, imgs, caption, deviation, [file] if file else [])
+        files: list[File] = [*imgs, file] if file else list(imgs)
+        return Illust(deviation_id, files, caption, deviation)
 
     def get_images(self, deviation: dict) -> list[Image]:
         """Get images from deviation."""

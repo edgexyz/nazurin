@@ -1,4 +1,6 @@
 import asyncio
+from dataclasses import dataclass
+from pathlib import Path
 from time import time
 
 import aiofiles.os
@@ -7,18 +9,20 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import FSInputFile, InputMediaPhoto, Message
+from aiogram.types import FSInputFile, InputMediaPhoto, InputMediaVideo, Message
 
 from nazurin import config
 from nazurin.database import Database
-from nazurin.models import File, Illust, Ugoira
+from nazurin.models import Animation, File, Illust, Image, Media
 from nazurin.sites import SiteManager
 from nazurin.storage import Storage
 from nazurin.utils import logger
 from nazurin.utils.decorators import retry_after
 from nazurin.utils.exceptions import AlreadyExistsError, NazurinError
 from nazurin.utils.helpers import (
+    TG_VIDEO_FILE_SIZE_LIMIT,
     handle_bad_request,
+    prepare_video_for_telegram,
     remove_files_older_than,
     resize_image_for_telegram,
     sanitize_caption,
@@ -26,6 +30,16 @@ from nazurin.utils.helpers import (
 
 TG_GROUP_NUMBER_LIMIT = 10
 TG_GROUP_SIZE_LIMIT = 50 * 1024 * 1024  # 50 MB
+
+
+@dataclass
+class _PreparedMedia:
+    item: Media
+    path: str | Path
+    size: int
+    width: int = 0
+    height: int = 0
+    duration: int = 0
 
 
 class NazurinBot(Bot):
@@ -55,53 +69,179 @@ class NazurinBot(Bot):
         if self.cleanup_task:
             self.cleanup_task.cancel()
 
+    @staticmethod
+    async def _prepare_media_items(illust: Illust) -> list[_PreparedMedia]:
+        prepared_items: list[_PreparedMedia] = []
+        for item in illust.media:
+            if isinstance(item, Image):
+                resized_path = await resize_image_for_telegram(item.path)
+                size = await aiofiles.os.path.getsize(resized_path)
+                prepared_items.append(
+                    _PreparedMedia(item, resized_path, size, item.width, item.height),
+                )
+            else:
+                prepared = await prepare_video_for_telegram(
+                    item, TG_VIDEO_FILE_SIZE_LIMIT
+                )
+                if prepared is None:
+                    logger.warning(
+                        "Video {} exceeds Telegram 50MB limit and has no smaller "
+                        "variant, skipping in gallery",
+                        item.name,
+                    )
+                    continue
+                prepared_items.append(
+                    _PreparedMedia(
+                        item,
+                        prepared.path,
+                        prepared.size,
+                        prepared.width,
+                        prepared.height,
+                        item.duration,
+                    ),
+                )
+        return prepared_items
+
+    @staticmethod
+    def _group_media(
+        prepared_items: list[_PreparedMedia],
+    ) -> list[list[_PreparedMedia]]:
+        # Split media items into groups of max 10 items and max 50MB each
+        groups: list[list[_PreparedMedia]] = []
+        current_group: list[_PreparedMedia] = []
+        current_size = 0
+
+        for entry in prepared_items:
+            if current_group and (
+                len(current_group) >= TG_GROUP_NUMBER_LIMIT
+                or current_size + entry.size > TG_GROUP_SIZE_LIMIT
+            ):
+                groups.append(current_group)
+                current_group = []
+                current_size = 0
+            current_group.append(entry)
+            current_size += entry.size
+
+        if current_group:
+            groups.append(current_group)
+        return groups
+
     @retry_after
     @flags.chat_action(ChatAction.UPLOAD_PHOTO)
-    async def send_single_group(
+    async def send_single_photo(
         self,
-        imgs: list[InputMediaPhoto],
+        entry: _PreparedMedia,
         caption: str,
         chat_id: int,
         reply_to: int | None = None,
     ):
-        imgs[0].caption = caption
-        await self.send_media_group(chat_id, imgs, reply_to_message_id=reply_to)
+        await self.send_photo(
+            chat_id,
+            FSInputFile(entry.path),
+            caption=caption,
+            reply_to_message_id=reply_to,
+        )
 
-    async def send_photos(
+    @retry_after
+    @flags.chat_action(ChatAction.UPLOAD_VIDEO)
+    async def send_single_video(
+        self,
+        entry: _PreparedMedia,
+        caption: str,
+        chat_id: int,
+        reply_to: int | None = None,
+    ):
+        await self.send_video(
+            chat_id,
+            FSInputFile(entry.path),
+            width=entry.width or None,
+            height=entry.height or None,
+            duration=entry.duration or None,
+            supports_streaming=True,
+            caption=caption,
+            reply_to_message_id=reply_to,
+        )
+
+    @retry_after
+    @flags.chat_action(ChatAction.UPLOAD_VIDEO)
+    async def send_single_animation(
+        self,
+        entry: _PreparedMedia,
+        caption: str,
+        chat_id: int,
+        reply_to: int | None = None,
+    ):
+        await self.send_animation(
+            chat_id,
+            FSInputFile(entry.path),
+            width=entry.width or None,
+            height=entry.height or None,
+            duration=entry.duration or None,
+            caption=caption,
+            reply_to_message_id=reply_to,
+        )
+
+    @retry_after
+    @flags.chat_action(ChatAction.UPLOAD_PHOTO)
+    async def send_single_group(
+        self,
+        group: list[_PreparedMedia],
+        caption: str,
+        chat_id: int,
+        reply_to: int | None = None,
+    ):
+        media: list[InputMediaPhoto | InputMediaVideo] = []
+        for entry in group:
+            if isinstance(entry.item, Image):
+                media.append(InputMediaPhoto(media=FSInputFile(entry.path)))
+            else:
+                media.append(
+                    InputMediaVideo(
+                        media=FSInputFile(entry.path),
+                        width=entry.width or None,
+                        height=entry.height or None,
+                        duration=entry.duration or None,
+                        supports_streaming=True,
+                    ),
+                )
+        media[0].caption = caption
+        await self.send_media_group(chat_id, media, reply_to_message_id=reply_to)
+
+    async def send_media(
         self,
         illust: Illust,
         chat_id: int,
         reply_to: int | None = None,
     ):
         caption = sanitize_caption(illust.caption)
-        groups = []
-        imgs = illust.images
-        if len(imgs) == 0:
-            raise NazurinError("No image to send, try download option.")
+        if not illust.has_media():
+            raise NazurinError("No media to send, try download option.")
 
-        # Split a list of images into groups of max 50MB each
-        groups: list[list[InputMediaPhoto]] = []
-        current_group: list[InputMediaPhoto] = []
-        current_size = 0
+        prepared_items = await self._prepare_media_items(illust)
+        if not prepared_items:
+            notice = (
+                f"{caption}\n\n"
+                "(Media exceeds Telegram 50MB limit and was skipped in gallery.)"
+            ).strip()
+            await self.send_message(
+                chat_id,
+                notice,
+                reply_to_message_id=reply_to,
+            )
+            return
 
-        for img in imgs:
-            resized_img = await resize_image_for_telegram(img.path)
-            img_size = await aiofiles.os.path.getsize(resized_img)
-            if (
-                len(current_group) >= TG_GROUP_NUMBER_LIMIT
-                or current_size + img_size > TG_GROUP_SIZE_LIMIT
-            ):
-                groups.append(current_group)
-                current_group = []
-                current_size = 0
-            current_group.append(InputMediaPhoto(media=FSInputFile(resized_img)))
-            current_size += img_size
-
-        if current_group:
-            groups.append(current_group)
-
+        groups = self._group_media(prepared_items)
         for group in groups:
-            await self.send_single_group(group, caption, chat_id, reply_to)
+            if len(group) == 1:
+                entry = group[0]
+                if isinstance(entry.item, Image):
+                    await self.send_single_photo(entry, caption, chat_id, reply_to)
+                elif isinstance(entry.item, Animation):
+                    await self.send_single_animation(entry, caption, chat_id, reply_to)
+                else:
+                    await self.send_single_video(entry, caption, chat_id, reply_to)
+            else:
+                await self.send_single_group(group, caption, chat_id, reply_to)
 
     async def send_illust(
         self,
@@ -112,20 +252,12 @@ class NazurinBot(Bot):
         reply_to = message.message_id if message else None
         if not chat_id:
             chat_id = message.chat.id
-        elif chat_id != reply_to:  # Sending to different chat, can't reply
+        elif not message or chat_id != message.chat.id:
+            # Sending to different chat, can't reply
             reply_to = None
         try:
-            if isinstance(illust, Ugoira):
-                # Note: Videos have a 50MB limit, but we only resize images for now
-                await self.send_animation(
-                    chat_id,
-                    FSInputFile(illust.video.path),  # TODO: Handle URL
-                    caption=sanitize_caption(illust.caption),
-                    reply_to_message_id=reply_to,
-                )
-            else:
-                await illust.download()
-                await self.send_photos(illust, chat_id, reply_to)
+            await illust.download()
+            await self.send_media(illust, chat_id, reply_to)
         except TelegramBadRequest as error:
             await handle_bad_request(message, error)
 
@@ -160,20 +292,18 @@ class NazurinBot(Bot):
         illust: Illust,
         message: Message | None = None,
     ):
-        if isinstance(illust, Ugoira):
-            await self.send_illust(illust, message, config.GALLERY_ID)
+        if not illust.has_media():
+            await self.send_message(config.GALLERY_ID, "\n".join(urls))
         elif (
             message
             and message.forward_origin is not None
             and message.photo
-            # If there're multiple images,
-            # then send a new message instead of forwarding an existing one,
-            # since we currently can't forward albums correctly.
-            and not illust.has_multiple_images()
+            # If there're multiple images or non-image media,
+            # send a new message instead of forwarding an existing one,
+            # since we currently can't forward albums or video links correctly.
+            and illust.is_single_image()
         ):
             await message.forward(config.GALLERY_ID)
-        elif not illust.has_image():
-            await self.send_message(config.GALLERY_ID, "\n".join(urls))
         else:
             await self.send_illust(illust, message, config.GALLERY_ID)
 

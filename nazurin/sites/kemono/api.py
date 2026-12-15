@@ -214,10 +214,9 @@ class Kemono:
         identifier = filter(lambda x: x, [service, user_id, post_id, revision_id])
         return KemonoIllust(
             "_".join(identifier),
-            images,
+            [*images, *download_files],
             caption,
             post,
-            download_files,
             site_config=self._site_config,
         )
 

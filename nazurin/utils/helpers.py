@@ -1,31 +1,41 @@
+from __future__ import annotations
+
 import asyncio
 import os
 import pathlib
 import re
 import shutil
 import time
-from collections.abc import Callable, Coroutine, Iterable
+from dataclasses import dataclass
 from datetime import datetime
 from html import escape
 from mimetypes import guess_type
 from pathlib import Path
 from string import capwords
+from typing import TYPE_CHECKING
 
 import aiofiles
 import aiofiles.os
+import aiohttp
 import aiojobs
 from aiogram.enums import MessageEntityType
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import Message
 from humanize import naturalsize
 from PIL import Image as PILImage
 from PIL.Image import Resampling
 
-from nazurin.models import Caption
-from nazurin.utils.decorators import async_wrap
+from nazurin.utils.decorators import async_wrap, network_retry
 from nazurin.utils.exceptions import NazurinError
+from nazurin.utils.network import Request
 
 from . import logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine, Iterable
+
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.types import Message
+
+    from nazurin.models import Caption, Video
 
 FILENAME_MAX_LENGTH = 255
 CAPTION_MAX_LENGTH = 1024
@@ -40,6 +50,15 @@ WEBPAGE_CURL_FAILED = "WEBPAGE_CURL_FAILED"
 TG_PHOTO_WIDTH_HEIGHT_RATIO_LIMIT = 20
 TG_PHOTO_DIMENSION_LIMIT = 10000
 TG_PHOTO_FILE_SIZE_LIMIT = 10 * 1024 * 1024  # 10 MB
+TG_VIDEO_FILE_SIZE_LIMIT = 50 * 1024 * 1024  # 50 MB
+
+
+@dataclass
+class PreparedVideo:
+    path: Path
+    size: int
+    width: int = 0
+    height: int = 0
 
 
 async def handle_bad_request(message: Message, error: TelegramBadRequest):
@@ -341,6 +360,89 @@ def resize_image_for_telegram(path: str | os.PathLike) -> Path:
     except OSError as error:
         logger.warning("Failed to resize image {}: {}", path, error)
         return path
+
+
+async def _head_content_length(session: Request, url: str) -> int | None:
+    try:
+        async with session.head(url) as response:
+            if response.ok and (
+                content_length := response.headers.get("Content-Length")
+            ):
+                return int(content_length)
+    except (aiohttp.ClientError, ValueError) as error:
+        logger.debug("Failed to HEAD video variant {}: {}", url, error)
+    return None
+
+
+@network_retry
+async def _download_video_variant(session: Request, url: str, path: Path) -> int | None:
+    if (
+        await aiofiles.os.path.exists(path)
+        and (stat := await aiofiles.os.stat(path)).st_size != 0
+    ):
+        return stat.st_size
+    await ensure_existence_async(str(path.parent))
+    logger.info("Downloading fallback video {} to {}...", url, path)
+    await session.download(url, path)
+    if await aiofiles.os.path.exists(path):
+        size = (await aiofiles.os.stat(path)).st_size
+        logger.info("Downloaded fallback video to {}, size = {}", path, size)
+        return size
+    return None
+
+
+async def prepare_video_for_telegram(
+    video: Video,
+    max_size: int = TG_VIDEO_FILE_SIZE_LIMIT,
+) -> PreparedVideo | None:
+    """Return a Telegram-compatible local video (`PreparedVideo`).
+
+    Uses the original file when within `max_size`, or falls back to the highest
+    bitrate variant that fits `max_size` stored in a separate temporary file.
+    """
+    orig_size = await video.size()
+    if orig_size is None:
+        return None
+    if orig_size <= max_size:
+        return PreparedVideo(Path(video.path), orig_size, video.width, video.height)
+    if not video.variants:
+        return None
+
+    stem, ext = os.path.splitext(video.name)
+    async with Request() as session:
+        for idx, variant in enumerate(video.variants):
+            if not variant.url or variant.url == video.url:
+                continue
+            remote_size = await _head_content_length(session, variant.url)
+            if remote_size is not None and remote_size > max_size:
+                continue
+            fallback_path = Path(
+                video.local_dir,
+                sanitize_filename(f"{stem}_tg_{idx}{ext}"),
+            )
+            try:
+                size = await _download_video_variant(
+                    session, variant.url, fallback_path
+                )
+            except (aiohttp.ClientError, NazurinError) as error:
+                logger.warning(
+                    "Failed to download fallback video variant {}: {}",
+                    variant.url,
+                    error,
+                )
+                if await aiofiles.os.path.exists(fallback_path):
+                    await aiofiles.os.remove(fallback_path)
+                continue
+            if size is not None and size <= max_size:
+                return PreparedVideo(
+                    fallback_path,
+                    size,
+                    variant.width or video.width,
+                    variant.height or video.height,
+                )
+            if await aiofiles.os.path.exists(fallback_path):
+                await aiofiles.os.remove(fallback_path)
+    return None
 
 
 async def run_in_pool(tasks: Iterable[Coroutine], pool_size: int):

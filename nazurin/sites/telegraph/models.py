@@ -106,9 +106,9 @@ class TelegraphIllust(Illust):
         self.page_file.destination = destination
         super().__init__(
             id=page.path,
+            files=[self.article_file, self.page_file],
             caption=caption,
             metadata=metadata,
-            files=[self.article_file, self.page_file],
         )
         self.raw_response = raw_response
         self.page = page
@@ -192,7 +192,8 @@ class TelegraphIllust(Illust):
                 ],
             )
 
-        self.images = [image for image, _ in results if image is not None]
+        downloaded_images = [image for image, _ in results if image is not None]
+        self.files = [*downloaded_images, self.article_file, self.page_file]
         return {
             occurrence: PurePosixPath("assets", image.name).as_posix()
             for image, occurrence in results
@@ -280,5 +281,5 @@ class TelegraphIllust(Illust):
         self._workspace = None
         self.article_file.local_dir = TEMP_DIR
         self.page_file.local_dir = TEMP_DIR
-        self.images = []
+        self.files = [self.article_file, self.page_file]
         self._prepared = False
